@@ -1,6 +1,4 @@
-mod actions;
 mod app;
-mod state;
 mod ui;
 
 use std::{io, time::Duration};

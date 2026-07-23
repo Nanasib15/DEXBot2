@@ -1,12 +1,16 @@
-use std::time::{Duration, Instant};
+use std::{
+    path::PathBuf,
+    time::{Duration, Instant},
+};
 
 use anyhow::Result;
 use crossterm::event::KeyCode;
 use ratatui::widgets::ListState;
 
-use crate::{actions::{self, DashboardAction, Risk}, state};
-
-const DANGER_CONFIRM_TOKEN: &str = "DELETE";
+use dexbot2_core::{
+    actions::{self, Confirmation, ConfirmationRequired, DashboardAction, Risk, DANGER_TOKEN},
+    state,
+};
 
 #[derive(Clone, Copy, Debug)]
 pub enum Tab {
@@ -35,6 +39,7 @@ pub enum PendingAction {
 
 #[derive(Debug)]
 pub struct App {
+    pub repo_root: PathBuf,
     pub snapshot: state::Snapshot,
     pub selected_bot: usize,
     pub selected_action: usize,
@@ -49,7 +54,10 @@ pub struct App {
 
 impl App {
     pub fn new() -> Result<Self> {
-        let snapshot = state::load_snapshot()?;
+        // Preserve the historical behavior: the dashboard is launched from the
+        // DEXBot2 repository root, so the current directory is the repo root.
+        let repo_root = std::env::current_dir()?;
+        let snapshot = state::load_snapshot(&repo_root)?;
         let actions = actions::dashboard_actions();
 
         let mut bot_list_state = ListState::default();
@@ -63,6 +71,7 @@ impl App {
         }
 
         Ok(Self {
+            repo_root,
             snapshot,
             selected_bot: 0,
             selected_action: 0,
@@ -91,7 +100,7 @@ impl App {
     }
 
     fn reload_snapshot(&mut self, announce: bool) -> Result<()> {
-        self.snapshot = state::load_snapshot()?;
+        self.snapshot = state::load_snapshot(&self.repo_root)?;
         if self.snapshot.bots.is_empty() {
             self.selected_bot = 0;
             self.bot_list_state.select(None);
@@ -212,7 +221,9 @@ impl App {
         self.action_list_state.select(Some(self.selected_action));
         let action = &self.actions[self.selected_action];
         match action.risk {
-            Risk::Safe => self.execute_action(self.selected_action)?,
+            Risk::Safe => {
+                self.execute_action(self.selected_action, Confirmation::None)?;
+            }
             Risk::Confirm => {
                 self.pending_action = Some(PendingAction::Confirm {
                     action_index: self.selected_action,
@@ -238,7 +249,7 @@ impl App {
                 KeyCode::Char('y') | KeyCode::Char('Y') => {
                     let index = *action_index;
                     self.pending_action = None;
-                    self.execute_action(index)?;
+                    self.execute_action(index, Confirmation::Confirmed)?;
                 }
                 KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => {
                     self.pending_action = None;
@@ -255,18 +266,22 @@ impl App {
                     typed.pop();
                 }
                 KeyCode::Enter => {
-                    if typed == DANGER_CONFIRM_TOKEN {
-                        let index = *action_index;
+                    // The library is the sole validator of the typed token: it
+                    // rejects the run with ConfirmationRequired on mismatch.
+                    let index = *action_index;
+                    let confirmation = Confirmation::DangerToken(typed.clone());
+                    if self.execute_action(index, confirmation)? {
                         self.pending_action = None;
-                        self.execute_action(index)?;
                     } else {
+                        // Token rejected: keep the modal (and typed input) open
+                        // so the operator can correct it, as before.
                         self.last_output = format!(
-                            "Confirmation token mismatch. Type {DANGER_CONFIRM_TOKEN} and press Enter."
+                            "Confirmation token mismatch. Type {DANGER_TOKEN} and press Enter."
                         );
                     }
                 }
                 KeyCode::Char(c) => {
-                    if c.is_ascii_alphanumeric() && typed.len() < DANGER_CONFIRM_TOKEN.len() {
+                    if c.is_ascii_alphanumeric() && typed.len() < DANGER_TOKEN.len() {
                         typed.push(c.to_ascii_uppercase());
                     }
                 }
@@ -277,21 +292,28 @@ impl App {
         Ok(false)
     }
 
-    fn execute_action(&mut self, index: usize) -> Result<()> {
+    /// Returns `Ok(false)` when the library rejected the run because the
+    /// confirmation did not cover the action's risk level; any other outcome
+    /// (success or script failure) is `Ok(true)` and reported in the output
+    /// pane.
+    fn execute_action(&mut self, index: usize, confirmation: Confirmation) -> Result<bool> {
         if self.actions.is_empty() {
-            return Ok(());
+            return Ok(true);
         }
         let action = &self.actions[index];
-        match action.execute() {
+        match action.execute(&self.repo_root, &confirmation) {
             Ok(output) => {
                 self.last_output = output;
                 let _ = self.reload_snapshot(false);
             }
             Err(err) => {
+                if err.downcast_ref::<ConfirmationRequired>().is_some() {
+                    return Ok(false);
+                }
                 self.last_output = err.to_string();
             }
         }
-        Ok(())
+        Ok(true)
     }
 
     pub fn selected_bot(&self) -> Option<&state::BotStatus> {

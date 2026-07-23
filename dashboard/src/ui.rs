@@ -5,6 +5,8 @@ use ratatui::{
     Frame,
 };
 
+use dexbot2_core::actions::DANGER_TOKEN;
+
 use crate::{
     app::{App, PendingAction, Tab},
 };
@@ -187,7 +189,7 @@ fn render_modal(frame: &mut Frame, app: &App) {
         PendingAction::Danger { action_index, typed } => {
             let action = &app.actions[*action_index];
             format!(
-                "Action: {}\nRisk: danger\n\nType DELETE and press Enter to continue.\nCurrent input: {}\nEsc cancels.",
+                "Action: {}\nRisk: danger\n\nType {DANGER_TOKEN} and press Enter to continue.\nCurrent input: {}\nEsc cancels.",
                 action.name, typed
             )
         }
